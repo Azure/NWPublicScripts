@@ -109,6 +109,8 @@ $htmlNewTable = @"
 
 $mutex = $null
 $numOfThreads = 16
+# Set when a migration did not complete, so that no further subscriptions/regions are modified
+$migrationState = @{ "stop" = $false }
 
 #endregion
 
@@ -121,15 +123,18 @@ function Print-FlowLog($fl)
     Write-Host $fl.Enabled
     Write-Host $fl.StorageId
 
+    # Write-Host (not pipeline output) so that callers' return values are not polluted
     if ($null -ne $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration)
     {
-        $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled
-        $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval
-        $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceId
-        $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceRegion
-        $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId
+        Write-Host $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled
+        Write-Host $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval
+        Write-Host $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceId
+        Write-Host $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceRegion
+        Write-Host $fl.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId
     }
 }
+
+$printFlowLogStr = ${function:Print-FlowLog}.ToString()
 
 function Print-ProcessedFlowlogInfo($flName, $resourceId)
 {
@@ -171,8 +176,6 @@ function Print-FlowLogs($flList)
         }
     }
 
-    Get-Job | Wait-Job
-
     Write-Host ""
     Write-Host "$(Get-Date) List of flowlogs in subscription" $subscriptionId "in region" $region  -ForeGroundColor  Blue
     $data | Format-Table -AutoSize -Wrap
@@ -187,7 +190,7 @@ function Print-FlowLogs($flList)
 
 #region Compare_Utilites
 
-function Compare-Output($createFlowlogTragetList, $disabledFlList, $expectedCreatedFlowLogs, $printLogs)
+function Compare-Output($createFlowlogTargetList, $disabledFlList, $expectedCreatedFlowLogs, $printLogs)
 {
     if ($disabledFlList.Count -ne $expectedDisabledTargetFlMap.Count)
     {
@@ -204,11 +207,11 @@ function Compare-Output($createFlowlogTragetList, $disabledFlList, $expectedCrea
         return $false
     }
 
-    if ($createFlowlogTragetList.Count -ne $expectedCreatedFlowLogs.Count)
+    if ($createFlowlogTargetList.Count -ne $expectedCreatedFlowLogs.Count)
     {
         if ($printLogs)
         {
-            Write-Host "created list don't match" $createFlowlogTragetList.Count  $expectedCreatedFlowLogs.Count -ForeGroundColor Red
+            Write-Host "created list don't match" $createFlowlogTargetList.Count  $expectedCreatedFlowLogs.Count -ForeGroundColor Red
         }
 
         return $false
@@ -227,13 +230,13 @@ function Compare-Output($createFlowlogTragetList, $disabledFlList, $expectedCrea
         }
     }
 
-    foreach($targetId in $createFlowlogTragetList.Keys)
+    foreach($targetId in $createFlowlogTargetList.Keys)
     {
-        if($expectedCreatedFlowLogs.ContainsKey($targetId) -eq $false -or $expectedCreatedFlowLogs[$targetId].Contains($createFlowlogTragetList[$targetId].Name) -eq $false)
+        if($expectedCreatedFlowLogs.ContainsKey($targetId) -eq $false -or $expectedCreatedFlowLogs[$targetId].Contains($createFlowlogTargetList[$targetId].Name) -eq $false)
         {
             if ($printLogs)
             {
-                Write-host "Not matching, existing:" $targetId $createFlowlogTragetList[$targetId].Name "expected:" $expectedCreatedFlowLogs[$targetId] -ForeGroundColor Red
+                Write-host "Not matching, existing:" $targetId $createFlowlogTargetList[$targetId].Name "expected:" $expectedCreatedFlowLogs[$targetId] -ForeGroundColor Red
             }
 
             return $false
@@ -296,7 +299,7 @@ function Compare-FlowLogSetting($expected, $found, $printLogs)
 
 $compareFlowLogSettingStr = ${function:Compare-FlowLogSetting}.ToString()
 
-function Compare-CreatedFlowLogSettings($expected, $found, $taregtId)
+function Compare-CreatedFlowLogSettings($expected, $found, $targetId)
 {
     if ($null -eq $found)
     {
@@ -310,9 +313,9 @@ function Compare-CreatedFlowLogSettings($expected, $found, $taregtId)
         return $false
     }
 
-    if ($found.TargetResourceId -ne $taregtId)
+    if ($found.TargetResourceId -ne $targetId)
     {
-        Write-Host "Incorrect targetId. Expected:" $taregtId "Found:" $found.TargetResourceId -ForeGroundColor Red
+        Write-Host "Incorrect targetId. Expected:" $targetId "Found:" $found.TargetResourceId -ForeGroundColor Red
         return $false
     }
 
@@ -329,11 +332,15 @@ function Compare-CreatedFlowLogSettings($expected, $found, $taregtId)
     return $true
 }
 
+# Parallel runspaces must bind this, Compare-FlowLogSetting and Print-FlowLog, each to its own name
+$compareCreatedFlowLogSettingsStr = ${function:Compare-CreatedFlowLogSettings}.ToString()
+
 #endregion
 
 #region Flowlog_CRUD
 
-function Create-FlowLog($targetId, $flSettings, $createdVnetFlowlogs, $targetEtagMap, $mutex, $reportFileName)
+# $flName must already be validated by Resolve-FlowLogNames
+function Create-FlowLog($targetId, $flSettings, $createdVnetFlowlogs, $flName, $mutex, $reportFileName)
 {
     $targetResource = Get-AzResource -ResourceId $targetId
 
@@ -343,115 +350,222 @@ function Create-FlowLog($targetId, $flSettings, $createdVnetFlowlogs, $targetEta
         return $false
     }
 
-    if ($targetResource.ResourceType -eq 'Microsoft.Network/virtualNetworks/subnets')
+    $setError = $null
+    $failureReason = $null
+    $fl = $null
+    $isExpectedFl = $false
+
+    # An existing flowlog is never modified, so that rollback never has to delete or restore a resource this run did not create
+    try
     {
-        $components = $targetId.Split('/')
-        $vnetName = $components[8]
-        $flName = $targetResource.Name + '-' + $vnetName + '-' + $targetResource.ResourceGroupName + '-flowlog'
-        $flName = $flName.Substring(0, [math]::Min(80, $flName.Length)) #truncating flowlog to size 80 as resources can have name of maximum size 80
+        $null = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -ErrorAction Stop
+        $failureReason = "A flowlog named " + $flName + " already exists"
     }
-    else
+    catch
     {
-        $flName = $targetResource.Name + '-' + $targetResource.ResourceGroupName + '-flowlog'
-        $flName = $flName.Substring(0, [math]::Min(80, $flName.Length)) #truncating flowlog to size 80 as resources can have name of maximum size 80
+        if ($_.Exception.Message -notmatch 'NotFound')
+        {
+            $failureReason = "Could not check whether flowlog " + $flName + " already exists: " + $_.Exception.Message
+        }
     }
 
-    if (($null -eq $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration) -or (-not $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId))
+    if ($null -eq $failureReason)
     {
-        Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -TargetResourceId $targetId -StorageId $flSettings.StorageId -Enabled $flSettings.Enabled -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force
-        Start-Sleep -Seconds 10
-        $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName
-        $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $targetId
-        $mutex.WaitOne()
-
         try
         {
-            if ($null -ne $fl)
+            if (($null -eq $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration) -or (-not $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId))
             {
-                [void]$createdVnetFlowlogs.Add($fl)
+                $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -TargetResourceId $targetId -StorageId $flSettings.StorageId -Enabled $flSettings.Enabled -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force -ErrorAction Stop
             }
-
-            if ($isExpectedFl -eq $false)
+            else
             {
-                Write-Host "Creation of a flowlog" $flName "failed" -ForeGroundColor Red
-                Write-Host "Continuing with creation of rest of flowlogs" -ForeGroundColor Blue
-                ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Creation of a flowlog" + $flName + "failed</li>") | Out-File $using:reportFileName -Append
-                return $false
+                $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -TargetResourceId $targetId -StorageId $flSettings.StorageId -Enabled $flSettings.Enabled -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force -ErrorAction Stop
             }
         }
-        finally
+        catch
         {
-            $mutex.ReleaseMutex()
+            $setError = $_
         }
-    }
-    else
-    {
-        Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -TargetResourceId $targetId -StorageId $flSettings.StorageId -Enabled $flSettings.Enabled -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force
+
         Start-Sleep -Seconds 10
-        $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName
-        $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $targetId
-        $mutex.WaitOne()
-
-        try
-        {
-            if ($null -ne $fl)
-            {
-                [void]$createdVnetFlowlogs.Add($fl)
-            }
-
-            if ($isExpectedFl -eq $false)
-            {
-                Write-Host "Creation of a flowlog" $flName "failed" -ForeGroundColor Red
-                Write-Host "Continuing with creation of rest of flowlogs" -ForeGroundColor Blue
-                ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Creation of a flowlog" + $flName + "failed</li>") | Out-File $using:reportFileName -Append
-                return $false
-            }
-        }
-        finally
-        {
-            $mutex.ReleaseMutex()
-        }
+        $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flName -ErrorAction SilentlyContinue
+        $isExpectedFl = ($null -eq $setError) -and (Compare-CreatedFlowLogSettings $flSettings $fl $targetId)
     }
 
-    $mutex.WaitOne()
+    [void]$mutex.WaitOne()
 
     try
     {
-        Write-Host "Created flowlog:" $fl.Name "with target:" $fl.TargetResourceId -ForeGroundColor Green
-        ("<li class='list-group-item list-group-item-success'>$(Get-Date) Created flowlog:" + $fl.Name + "with target:" + $fl.TargetResourceId + "</li>") | Out-File $reportFileName -Append
+        # The name was free before the create, so a flowlog on it with this target was created by this run, even if the create failed.
+        # One with another target was created concurrently by someone else and must not be deleted on rollback
+        if ($null -ne $fl -and $fl.TargetResourceId -eq $targetId)
+        {
+            [void]$createdVnetFlowlogs.Add($fl)
+        }
+
+        if ($isExpectedFl)
+        {
+            Write-Host "Created flowlog:" $fl.Name "with target:" $fl.TargetResourceId -ForeGroundColor Green
+            ("<li class='list-group-item list-group-item-success'>$(Get-Date) Created flowlog: " + $fl.Name + " with target: " + $fl.TargetResourceId + "</li>") | Out-File $reportFileName -Append
+        }
+        else
+        {
+            if ($null -ne $failureReason)
+            {
+                Write-Host $failureReason -ForeGroundColor Red
+            }
+
+            if ($null -ne $setError)
+            {
+                Write-Host "Error while creating flowlog" $flName ":" $setError.Exception.Message -ForeGroundColor Red
+            }
+
+            Write-Host "Creation of a flowlog" $flName "failed" -ForeGroundColor Red
+            ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Creation of a flowlog " + $flName + " failed " + $failureReason + "</li>") | Out-File $reportFileName -Append
+        }
     }
     finally
     {
         $mutex.ReleaseMutex()
     }
 
-    return $true
+    return $isExpectedFl
 }
-
 $createFlowLogStr = ${function:Create-FlowLog}.ToString()
 
-function CreateAggregated-Flowlogs($createFlowlogTragetList, $disabledFlList, $createdVnetFlowlogs)
+# Target id format: /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Network/{type}/{name}[/subnets/{subnet}]
+function Get-DefaultFlowLogName($targetId)
 {
-    ($htmlTabHeader.replace("#tabId#", 'pills-migration')).replace("#message#", "$(Get-Date) This tab has logs related to migration process, like which flowlog is being created/disabled") | Out-File $reportFileName -Append
+    $components = $targetId.Split('/')
 
-    "</table><ul class='list-group'>" | Out-File $reportFileName -Append
-
-    $allSucceeded = @{"success" = $true}
-
-    $createFlowlogTragetList.Keys | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
-        $targetId = $_
-        ${function:Create-FlowLog} = $using:createFlowLogStr
-        ${function:Compare-CreatedFlowLogSettings} = $using:compareFlowLogSettingStr
-        $flSettings = ($using:createFlowlogTragetList)[$targetId]
-        ($using:allSucceeded).success = (Create-FlowLog $targetId $flSettings $using:createdVnetFlowlogs @{} $using:mutex $using:reportFileName) -and ($using:allSucceeded).success
+    if ($components.Count -gt 10)
+    {
+        $flName = $components[10] + '-' + $components[8] + '-' + $components[4] + '-flowlog'
+    }
+    else
+    {
+        $flName = $components[8] + '-' + $components[4] + '-flowlog'
     }
 
-    Get-Job | Wait-Job
+    return $flName.Substring(0, [math]::Min(80, $flName.Length)) #truncating flowlog to size 80 as resources can have name of maximum size 80
+}
 
-    $allSucceeded.success = (Disable-FlowLogs $disabledFlList) -and $allSucceeded.success
+# Generated names can be invalid, e.g. when truncation to 80 characters ends with '-', or already in use, so all of them are checked
+# before anything is modified. Returns target id -> flowlog name, or $null if the user cancels
+function Resolve-FlowLogNames($createFlowlogTargetList, $flList)
+{
+    $flNames = @{}
+    $usedNames = @{}
+
+    foreach ($fl in $flList)
+    {
+        $usedNames[$fl.Name] = $fl.TargetResourceId
+    }
+
+    foreach ($targetId in ($createFlowlogTargetList.Keys | Sort-Object))
+    {
+        $flName = Get-DefaultFlowLogName $targetId
+
+        while (($flName -notmatch '^\w([\w.-]{0,78}\w)?$') -or $usedNames.ContainsKey($flName))
+        {
+            Write-Host "Flowlog name '$flName' for target $targetId is invalid or already in use. A name must be 1-80 characters long, begin and end with a letter, digit or '_', and contain only letters, digits, '-', '_' or '.'" -ForeGroundColor Red
+            $flName = (Read-Host "Enter a valid flowlog name for this target, or press enter to cancel the migration").Trim()
+
+            if ($flName -eq '')
+            {
+                return $null
+            }
+        }
+
+        $flNames[$targetId] = $flName
+        $usedNames[$flName] = $targetId
+    }
+
+    return $flNames
+}
+
+function Create-FlowLogs($createFlowlogTargetList, $flNames, $disabledFlList, $createdVnetFlowlogs)
+{
+    $allSucceeded = @{"success" = $true}
+
+    $createFlowlogTargetList.Keys | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
+        $targetId = $_
+
+        # Once a flowlog could not be created no further changes are made, flowlogs already being created finish
+        if (-not ($using:allSucceeded).success)
+        {
+            [void]($using:mutex).WaitOne()
+
+            try
+            {
+                Write-Host "Skipped creation of flowlog for target" $targetId "as an earlier flowlog creation failed" -ForeGroundColor Yellow
+                ("<li class='list-group-item list-group-item-warning'>$(Get-Date) Skipped creation of flowlog for target " + $targetId + " as an earlier flowlog creation failed</li>") | Out-File $using:reportFileName -Append
+            }
+            finally
+            {
+                ($using:mutex).ReleaseMutex()
+            }
+
+            return
+        }
+
+        ${function:Create-FlowLog} = $using:createFlowLogStr
+        ${function:Compare-FlowLogSetting} = $using:compareFlowLogSettingStr
+        ${function:Compare-CreatedFlowLogSettings} = $using:compareCreatedFlowLogSettingsStr
+        ${function:Print-FlowLog} = $using:printFlowLogStr
+        $flSettings = ($using:createFlowlogTargetList)[$targetId]
+        $flName = ($using:flNames)[$targetId]
+
+        if (-not (Create-FlowLog $targetId $flSettings $using:createdVnetFlowlogs $flName $using:mutex $using:reportFileName))
+        {
+            [void]($using:mutex).WaitOne()
+
+            try
+            {
+                ($using:allSucceeded).success = $false
+            }
+            finally
+            {
+                ($using:mutex).ReleaseMutex()
+            }
+        }
+    }
+
+    return (Disable-FlowLogsIfAllCreated $disabledFlList $allSucceeded.success $reportFileName) -and $allSucceeded.success
+}
+
+# Everything that can fail before Azure is modified (finding targets, checking names) is done first, so such a failure changes nothing
+function Start-Migration($isAggregated, $createFlowlogTargetList, $flList, $targetEtagMap, $disabledFlList, $createdVnetFlowlogs)
+{
+    ($htmlTabHeader.replace("#tabId#", 'pills-migration')).replace("#message#", "$(Get-Date) This tab has logs related to migration process, like which flowlog is being created/disabled") | Out-File $reportFileName -Append
+    "</table><ul class='list-group'>" | Out-File $reportFileName -Append
+
+    $migrationSucceeded = $false
+    $flNames = $null
+
+    if (-not $isAggregated)
+    {
+        $createFlowlogTargetList = Get-NonAggregatedTargets $flList $targetEtagMap
+    }
+
+    if ($null -ne $createFlowlogTargetList)
+    {
+        $flNames = Resolve-FlowLogNames $createFlowlogTargetList $flList
+    }
+
+    if ($null -eq $flNames)
+    {
+        Write-Host "$(Get-Date) Migration stopped before any change, no flowlog was created or disabled" -ForeGroundColor Red
+        "<li class='list-group-item list-group-item-danger'>$(Get-Date) Migration stopped before any change, no flowlog was created or disabled</li>" | Out-File $reportFileName -Append
+    }
+    else
+    {
+        $migrationSucceeded = Create-FlowLogs $createFlowlogTargetList $flNames $disabledFlList $createdVnetFlowlogs
+    }
+
     "</ul>" | Out-File $reportFileName -Append
 
-    if ($allSucceeded.success)
+    if ($migrationSucceeded)
     {
         Write-Host "$(Get-Date) Migration done successfully" -ForeGroundColor Blue
         "<div class='alert alert-success'>Migration done successfully</div>" | Out-File $reportFileName -Append
@@ -464,33 +578,48 @@ function CreateAggregated-Flowlogs($createFlowlogTragetList, $disabledFlList, $c
 
     "</div>" | Out-File $reportFileName -Append
 
-    return $allSucceeded.success
+    return $migrationSucceeded
 }
-
-function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlowlogs, $targetEtagMap)
+# Finds which targets get a flowlog in non-aggregated mode without modifying anything.
+# Returns target id -> settings of the NSG flowlog, or $null if any target could not be resolved
+function Get-NonAggregatedTargets($flList, $targetEtagMap)
 {
-    ($htmlTabHeader.replace("#tabId#", 'pills-migration')).replace('#message#', "$(Get-Date) This tab has logs related to migration process, like which flowlog is being created/disabled") | Out-File $reportFileName -Append
-    "</table><ul class='list-group'>" | Out-File $reportFileName -Append
-
     $allSucceeded = @{ "success" = $true }
+    $targets = @{}
 
     $flList | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
         $flSettings = $_
         $targetResource = Get-AzResource -ResourceId $flSettings.TargetResourceId -ErrorAction SilentlyContinue
         $numOfThreads = $using:numOfThreads
-        $createFlowLogStr = $using:createFlowLogStr
-        $compareFlowLogSettingStr = $using:compareFlowLogSettingStr
         $getSubnetIdForNicStr = $using:getSubnetIdForNicStr
         $targetEtagMap = $using:targetEtagMap
-        $createdVnetFlowlogs = $using:createdVnetFlowlogs
-        $disabledFlList = $using:disabledFlList
+        $targets = $using:targets
         $mutex = $using:mutex
         $allSucceeded = $using:allSucceeded
         $reportFileName = $using:reportFileName
 
         if ($null -eq $targetResource)
         {
-            Write-Host "Target resource" $fl.TargetResourceId "not found for flowlog" $fl.Id -ForeGroundColor Yellow
+            if ($flSettings.TargetResourceId -notmatch '/networkSecurityGroups/')
+            {
+                Write-Host "Target resource" $flSettings.TargetResourceId "not found for flowlog" $flSettings.Id -ForeGroundColor Yellow
+                return
+            }
+
+            # Lookup may also fail transiently; a source NSG flowlog whose replacement could not be created must not be disabled
+            [void]$mutex.WaitOne()
+
+            try
+            {
+                $allSucceeded.success = $false
+                Write-Host "Target resource" $flSettings.TargetResourceId "not found for flowlog" $flSettings.Id "hence not creating vnet flowlog" -ForeGroundColor Red
+                ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Target resource " + $flSettings.TargetResourceId + " not found for flowlog " + $flSettings.Id + " hence not creating vnet flowlog</li>") | Out-File $reportFileName -Append
+            }
+            finally
+            {
+                $mutex.ReleaseMutex()
+            }
+
             return
         }
 
@@ -502,8 +631,6 @@ function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlow
 
             $nsg.Subnets | ForEach-Object -ThrottleLimit $using:numOfThreads -Parallel {
                 $subnet = $_
-                ${function:Create-FlowLog} = $using:createFlowLogStr
-                ${function:Compare-CreatedFlowLogSettings} = $using:compareFlowLogSettingStr
                 ${function:Get-SubnetIdForNic} = $using:getSubnetIdForNicStr
                 $isTargetPresent = $false
                 [void]($using:mutex).WaitOne()
@@ -512,17 +639,18 @@ function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlow
                 {
                     $isTargetPresent = ($using:targetEtagMap).ContainsKey($subnet.Id)
                     ($using:targetEtagMap)[$subnet.Id] = $null
+
+                    if (-not $isTargetPresent)
+                    {
+                        ($using:targets)[$subnet.Id] = $using:flSettings
+                    }
                 }
                 finally
                 {
                     ($using:mutex).ReleaseMutex()
                 }
 
-                if ($isTargetPresent -eq $false)
-                {
-                    ($using:allSucceeded).success = (Create-FlowLog $subnet.Id $using:flSettings $using:createdVnetFlowlogs $using:targetEtagMap $using:mutex $using:reportFileName) -and ($using:allSucceeded).success
-                }
-                else
+                if ($isTargetPresent)
                 {
                     [void]($using:mutex).WaitOne()
 
@@ -540,8 +668,6 @@ function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlow
 
             $nsg.NetworkInterfaces | ForEach-Object -ThrottleLimit $using:numOfThreads -Parallel {
                 $nic = $_
-                ${function:Create-FlowLog} = $using:createFlowLogStr
-                ${function:Compare-CreatedFlowLogSettings} = $using:compareFlowLogSettingStr
                 ${function:Get-SubnetIdForNic} = $using:getSubnetIdForNicStr
                 $isTargetPresent = $false
                 [void]($using:mutex).WaitOne()
@@ -550,72 +676,18 @@ function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlow
                 {
                     $isTargetPresent = ($using:targetEtagMap).ContainsKey($nic.Id)
                     ($using:targetEtagMap)[$nic.Id] = $nic.Id
+
+                    if (-not $isTargetPresent -and -not $nic.Id.Contains('/virtualMachineScaleSets/'))
+                    {
+                        ($using:targets)[$nic.Id] = $using:flSettings
+                    }
                 }
                 finally
                 {
                     ($using:mutex).ReleaseMutex()
                 }
 
-                if ($isTargetPresent -eq $false)
-                {
-                    if ($nic.Id.Contains('/virtualMachineScaleSets/'))
-                    {
-                        $subnetId = Get-SubnetIdForNic($nic.Id);
-
-                        if ($null -eq $subnetId)
-                        {
-                            [void]($using:mutex).WaitOne()
-
-                            try
-                            {
-                                Write-Host "Subnet not found for vmss nic hence not creating flowlog" -ForegroundColor Yellow
-                                ("<li class='list-group-item list-group-item-info'>$(Get-Date) Subnet not found for vmss nic hence not creating flowlog" + $fl.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
-                            }
-                            finally
-                            {
-                                ($using:mutex).ReleaseMutex()
-                            }
-                        }
-                        else
-                        {
-                            [void]($using:mutex).WaitOne()
-
-                            try
-                            {
-                                $isTargetPresent = ($using:targetEtagMap).ContainsKey($subnetId)
-                                ($using:targetEtagMap)[$subnetId] = $null
-                            }
-                            finally
-                            {
-                                ($using:mutex).ReleaseMutex()
-                            }
-
-                            if ($isTargetPresent -eq $false)
-                            {
-                                ($using:allSucceeded).success = (Create-FlowLog $subnetId $using:flSettings $using:createdVnetFlowlogs $using:targetEtagMap $using:mutex $using:reportFileName) -and ($using:allSucceeded).success
-                            }
-                            else
-                            {
-                                [void]($using:mutex).WaitOne()
-
-                                try
-                                {
-                                    Write-Host "Flowlog has already been created on subnet" $subnetId "of vmss nic" $nic.Id -ForeGroundColor Green
-                                    ("<li class='list-group-item list-group-item-success'>$(Get-Date) Flowlog has already been created on subnet " + $subnetId + " of vmss nic:" + $nic.Id + "</li>") | Out-File $using:reportFileName -Append
-                                }
-                                finally
-                                {
-                                    ($using:mutex).ReleaseMutex()
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        ($using:allSucceeded).success = (Create-FlowLog $nic.Id $using:flSettings $using:createdVnetFlowlogs $using:targetEtagMap $using:mutex $using:reportFileName) -and ($using:allSucceeded).success
-                    }
-                }
-                else
+                if ($isTargetPresent)
                 {
                     [void]($using:mutex).WaitOne()
 
@@ -629,30 +701,70 @@ function CreateNonAggregated-Flowlogs($flList, $disabledFlList, $createdVnetFlow
                         ($using:mutex).ReleaseMutex()
                     }
                 }
-            }
+                elseif ($nic.Id.Contains('/virtualMachineScaleSets/'))
+                {
+                    $subnetId = Get-SubnetIdForNic($nic.Id);
 
-            Get-Job | Wait-Job
+                    if ($null -eq $subnetId)
+                    {
+                        [void]($using:mutex).WaitOne()
+
+                        try
+                        {
+                            ($using:allSucceeded).success = $false
+                            Write-Host "Subnet not found for vmss nic" $nic.Id "hence not creating flowlog" -ForegroundColor Red
+                            ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Subnet not found for vmss nic " + $nic.Id + " of flowlog " + ($using:flSettings).Id + " hence not creating flowlog</li>") | Out-File $using:reportFileName -Append
+                        }
+                        finally
+                        {
+                            ($using:mutex).ReleaseMutex()
+                        }
+                    }
+                    else
+                    {
+                        [void]($using:mutex).WaitOne()
+
+                        try
+                        {
+                            $isSubnetPresent = ($using:targetEtagMap).ContainsKey($subnetId)
+                            ($using:targetEtagMap)[$subnetId] = $null
+
+                            if (-not $isSubnetPresent)
+                            {
+                                ($using:targets)[$subnetId] = $using:flSettings
+                            }
+                        }
+                        finally
+                        {
+                            ($using:mutex).ReleaseMutex()
+                        }
+
+                        if ($isSubnetPresent)
+                        {
+                            [void]($using:mutex).WaitOne()
+
+                            try
+                            {
+                                Write-Host "Flowlog has already been created on subnet" $subnetId "of vmss nic" $nic.Id -ForeGroundColor Green
+                                ("<li class='list-group-item list-group-item-success'>$(Get-Date) Flowlog has already been created on subnet " + $subnetId + " of vmss nic:" + $nic.Id + "</li>") | Out-File $using:reportFileName -Append
+                            }
+                            finally
+                            {
+                                ($using:mutex).ReleaseMutex()
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    Get-Job | Wait-Job
-    $allSucceeded.success = (Disable-FlowLogs $disabledFlList) -and $allSucceeded.success
-    "</ul>" | Out-File $reportFileName -Append
-
-    if ($allSucceeded.success)
+    if (-not $allSucceeded.success)
     {
-        Write-Host "$(Get-Date) Migration done successfully" -ForeGroundColor Blue
-        "<div class='alert alert-success'>Migration done successfully</div>" | Out-File $reportFileName -Append
-    }
-    else
-    {
-        Write-Host "$(Get-Date) There were some errors please go through report" -ForeGroundColor Red
-        "<div class='alert alert-danger'>There were some errors in migration please go through report</div>" | Out-File $reportFileName -Append
+        return $null
     }
 
-    "</div>" | Out-File $reportFileName -Append
-
-    return $allSucceeded.success
+    return $targets
 }
 
 function Delete-FlowLogs($flowLogList)
@@ -661,23 +773,40 @@ function Delete-FlowLogs($flowLogList)
 
     $flowLogList | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
         $fl = $_
-        Remove-AzNetworkWatcherFlowLog -ResourceId $fl.Id
-        Start-Sleep -Seconds 10
-        $deletedFl = Get-AzNetworkWatcherFlowLog -Location $fl.Location -Name $fl.Name -ErrorAction SilentlyContinue
+        $deleteError = $null
+        $deletedFl = $null
+
+        try
+        {
+            $null = Remove-AzNetworkWatcherFlowLog -ResourceId $fl.Id -ErrorAction Stop
+            Start-Sleep -Seconds 10
+            $deletedFl = Get-AzNetworkWatcherFlowLog -Location $fl.Location -Name $fl.Name -ErrorAction SilentlyContinue
+        }
+        catch
+        {
+            $deleteError = $_
+        }
+
         [void]($using:mutex).WaitOne()
 
         try
         {
-            if ($null -eq $deletedFl)
+            if ($null -eq $deleteError -and $null -eq $deletedFl)
             {
                 Write-Host "Deleted flowlog:" $fl.Name ", TargetResourceId: " $fl.TargetResourceId -ForeGroundColor Green
                 ("<li class='list-group-item list-group-item-success'>Deleted flowlog:" + $fl.Name + ", TargetResourceId: " + $fl.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
             }
             else
             {
-                $allSucceeded.success = $false
-                Write-Host "Failed to delete flowlog:" $fl.Name ", TargetResourceId: " $fl.TargetResourceId -ForeGroundColor Yellow
-                ("<li class='list-group-item list-group-item-info'>Failed to delete flowlog:" + $fl.Name + ", TargetResourceId: " + $fl.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
+                ($using:allSucceeded).success = $false
+
+                if ($null -ne $deleteError)
+                {
+                    Write-Host "Error while deleting flowlog" $fl.Name ":" $deleteError.Exception.Message -ForeGroundColor Red
+                }
+
+                Write-Host "Failed to delete flowlog:" $fl.Name ", TargetResourceId: " $fl.TargetResourceId -ForeGroundColor Red
+                ("<li class='list-group-item list-group-item-danger'>Failed to delete flowlog:" + $fl.Name + ", TargetResourceId: " + $fl.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
             }
         }
         finally
@@ -685,8 +814,6 @@ function Delete-FlowLogs($flowLogList)
             ($using:mutex).ReleaseMutex()
         }
     }
-
-    Get-Job | Wait-Job
 
     return $allSucceeded.success
 }
@@ -697,82 +824,94 @@ function Disable-FlowLogs($disabledFlList)
 
     $disabledFlList.Values | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
         $flSettings = $_
-        ${function:Compare-CreatedFlowLogSettings} = $using:compareFlowLogSettingStr
+        ${function:Compare-FlowLogSetting} = $using:compareFlowLogSettingStr
+        ${function:Compare-CreatedFlowLogSettings} = $using:compareCreatedFlowLogSettingsStr
+        ${function:Print-FlowLog} = $using:printFlowLogStr
 
         if ($flSettings.Enabled)
         {
             $flSettings.Enabled = $false
+            $isTAConfigured = ($null -ne $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration) -and [bool]$flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId
+            $setError = $null
 
-            if (($null -eq $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration) -or (-not $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId))
-            {
-                Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $false -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force
-
-                Start-Sleep -Seconds 10
-
-                $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name
-                $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId
-                ($using:allSucceeded).success = $isExpectedFl -and ($using:allSucceeded).success
-                [void]($using:mutex).WaitOne()
-
-                try
-                {
-                    if ($isExpectedFl -eq $false)
-                    {
-                        Write-Host "Disablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
-                        Write-Host "Continuing disablement of rest of flowlogs" -ForeGroundColor Blue
-                        ("<li class='list-group-item list-group-item-danger'>Disablement of a flowlog" + $flSettings.Id + "failed</li>") | Out-File $using:reportFileName -Append
-                    }
-                    else
-                    {
-                        Write-Host "Disabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Green
-                        ("<li class='list-group-item list-group-item-success'>Disabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
-                    }
-                }
-                finally
-                {
-                    ($using:mutex).ReleaseMutex()
-                }
-            }
-            else
+            if ($isTAConfigured)
             {
                 $isTAEnabled = $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled
                 $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled = $false
+            }
 
-                Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $false -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$false -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force
+            try
+            {
+                if ($isTAConfigured)
+                {
+                    $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $false -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$false -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force -ErrorAction Stop
+                }
+                else
+                {
+                    $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $false -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force -ErrorAction Stop
+                }
+            }
+            catch
+            {
+                $setError = $_
+            }
 
-                Start-Sleep -Seconds 10
+            Start-Sleep -Seconds 10
 
-                $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name
-                $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId
+            $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -ErrorAction SilentlyContinue
+            $isExpectedFl = ($null -eq $setError) -and (Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId)
+
+            if ($isTAConfigured)
+            {
+                # Restore original TA state so that rollback re-enables the flowlog with its original settings
                 $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled = $isTAEnabled
-                ($using:allSucceeded).success = $isExpectedFl -and ($using:allSucceeded).success
-                [void]($using:mutex).WaitOne()
+            }
 
-                try
+            [void]($using:mutex).WaitOne()
+
+            try
+            {
+                if ($isExpectedFl)
                 {
-                    if ($isExpectedFl -eq $false)
-                    {
-                        Write-Host "Disablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
-                        Write-Host "Continuing disablement of rest of flowlogs" -ForeGroundColor Blue
-                        ("<li class='list-group-item list-group-item-danger'>Disablement of a flowlog" + $flSettings.Id + "failed</li>") | Out-File $using:reportFileName -Append
-                    }
-                    else
-                    {
-                        Write-Host "Disabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Green
-                        ("<li class='list-group-item list-group-item-success'>Disabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
-                    }
+                    Write-Host "Disabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Green
+                    ("<li class='list-group-item list-group-item-success'>Disabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
                 }
-                finally
+                else
                 {
-                    ($using:mutex).ReleaseMutex()
+                    ($using:allSucceeded).success = $false
+
+                    if ($null -ne $setError)
+                    {
+                        Write-Host "Error while disabling flowlog" $flSettings.Name ":" $setError.Exception.Message -ForeGroundColor Red
+                    }
+
+                    Write-Host "Disablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
+                    Write-Host "Continuing disablement of rest of flowlogs" -ForeGroundColor Blue
+                    ("<li class='list-group-item list-group-item-danger'>Disablement of a flowlog " + $flSettings.Id + " failed</li>") | Out-File $using:reportFileName -Append
                 }
+            }
+            finally
+            {
+                ($using:mutex).ReleaseMutex()
             }
         }
     }
 
-    Get-Job | Wait-Job
-
     return $allSucceeded.success
+}
+
+function Disable-FlowLogsIfAllCreated($disabledFlList, $allCreated, $reportFileName)
+{
+    # Never disable source NSG flowlogs unless every vnet flowlog was created successfully, to avoid a gap in flow logging
+    if ($allCreated)
+    {
+        return Disable-FlowLogs $disabledFlList
+    }
+
+    Write-Host "$(Get-Date) One or more vnet flowlogs were not created successfully, hence NSG flowlogs were NOT disabled. Please go through the report, then retry the migration or roll back." -ForeGroundColor Red
+    "<li class='list-group-item list-group-item-danger'>$(Get-Date) One or more vnet flowlogs were not created successfully, hence NSG flowlogs were NOT disabled</li>" | Out-File $reportFileName -Append
+
+    return $false
 }
 
 function Enable-FlowLogs($disabledFlList)
@@ -781,76 +920,64 @@ function Enable-FlowLogs($disabledFlList)
 
     $disabledFlList.Values | ForEach-Object -ThrottleLimit $numOfThreads -Parallel {
         $flSettings = $_
-        ${function:Compare-CreatedFlowLogSettings} = $using:compareFlowLogSettingStr
+        ${function:Compare-FlowLogSetting} = $using:compareFlowLogSettingStr
+        ${function:Compare-CreatedFlowLogSettings} = $using:compareCreatedFlowLogSettingsStr
+        ${function:Print-FlowLog} = $using:printFlowLogStr
 
         if ($flSettings.Enabled -eq $false)
         {
             $flSettings.Enabled = $true
+            $setError = $null
 
-            if($null -eq $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration)
+            try
             {
-                Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $true -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force
-
-                Start-Sleep -Seconds 10
-
-                $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name
-                $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId
-                ($using:allSucceeded).success = $isExpectedFl -and ($using:allSucceeded).success
-                [void]($using:mutex).WaitOne()
-
-                try
+                if($null -eq $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration)
                 {
-                    if ($isExpectedFl -eq $false)
-                    {
-                        Write-Host "Enablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
-                        Write-Host "Continuing with enablement of rest of flowlogs" -ForeGroundColor Blue
-                        ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Enablement of a flowlog" + $flSettings.Id + "failed</li>") | Out-File $using:reportFileName -Append
-                    }
-                    else
-                    {
-                        Write-Host "Enabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Yellow
-                        ("<li class='list-group-item list-group-item-info'>Enabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
-                    }
+                    $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $true -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -Force -ErrorAction Stop
                 }
-                finally
+                else
                 {
-                    ($using:mutex).ReleaseMutex()
+                    $null = Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $true -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force -ErrorAction Stop
                 }
             }
-            else
+            catch
             {
-                Set-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -TargetResourceId $flSettings.TargetResourceId -StorageId $flSettings.StorageId -Enabled $true -EnableRetention $flSettings.RetentionPolicy.Enabled -RetentionPolicyDays $flSettings.RetentionPolicy.Days -FormatType $flSettings.Format.Type -FormatVersion $flSettings.Format.Version -EnableTrafficAnalytics:$flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.Enabled -TrafficAnalyticsWorkspaceId $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.WorkspaceResourceId -TrafficAnalyticsInterval $flSettings.FlowAnalyticsConfiguration.NetworkWatcherFlowAnalyticsConfiguration.TrafficAnalyticsInterval -Force
+                $setError = $_
+            }
 
-                Start-Sleep -Seconds 10
+            Start-Sleep -Seconds 10
 
-                $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name
-                $isExpectedFl = Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId
-                ($using:allSucceeded).success = $isExpectedFl -and ($using:allSucceeded).success
-                [void]($using:mutex).WaitOne()
+            $fl = Get-AzNetworkWatcherFlowLog -Location $flSettings.Location -Name $flSettings.Name -ErrorAction SilentlyContinue
+            $isExpectedFl = ($null -eq $setError) -and (Compare-CreatedFlowLogSettings $flSettings $fl $flSettings.TargetResourceId)
+            [void]($using:mutex).WaitOne()
 
-                try
+            try
+            {
+                if ($isExpectedFl)
                 {
-                    if ($isExpectedFl -eq $false)
-                    {
-                        Write-Host "Enablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
-                        Write-Host "Continuing with enablement of rest of flowlogs" -ForeGroundColor Blue
-                        ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Enablement of a flowlog" + $flSettings.Id + "failed</li>") | Out-File $using:reportFileName -Append
-                    }
-                    else
-                    {
-                        Write-Host "Enabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Yellow
-                        ("<li class='list-group-item list-group-item-info'>Enabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
-                    }
+                    Write-Host "Enabled flowlog:" $flSettings.Name "TargetResourceId:" $flSettings.TargetResourceId -ForeGroundColor Yellow
+                    ("<li class='list-group-item list-group-item-info'>Enabled flowlog:" + $flSettings.Name + "TargetResourceId:" + $flSettings.TargetResourceId + "</li>") | Out-File $using:reportFileName -Append
                 }
-                finally
+                else
                 {
-                    ($using:mutex).ReleaseMutex()
+                    ($using:allSucceeded).success = $false
+
+                    if ($null -ne $setError)
+                    {
+                        Write-Host "Error while enabling flowlog" $flSettings.Name ":" $setError.Exception.Message -ForeGroundColor Red
+                    }
+
+                    Write-Host "Enablement of a flowlog" $flSettings.Id "failed" -ForeGroundColor Red
+                    Write-Host "Continuing with enablement of rest of flowlogs" -ForeGroundColor Blue
+                    ("<li class='list-group-item list-group-item-danger'>$(Get-Date) Enablement of a flowlog " + $flSettings.Id + " failed</li>") | Out-File $using:reportFileName -Append
                 }
+            }
+            finally
+            {
+                ($using:mutex).ReleaseMutex()
             }
         }
     }
-
-    Get-Job | Wait-Job
 
     return $allSucceeded.success
 }
@@ -1308,11 +1435,10 @@ function Populate-Info($flList, $processList, $nsgNicFlMap, $nsgSubnetFlMap, $pa
         }
     }
 
-    Get-Job | Wait-Job
     Write-Host "$(Get-Date) - Metadata formation done for" $flowlogCount.count "resources" -ForeGroundColor Blue
 }
 
-function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentMap, $disabledFlList, $createFlowlogTragetList)
+function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentMap, $disabledFlList, $createFlowlogTargetList)
 {
     Write-Host ""
     Write-Host "Analysis report:" -ForeGroundColor Blue
@@ -1361,7 +1487,7 @@ function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentM
 
             if ($null -eq $processList[$vnetId]["Subnets"][$subnetId]["SubnetFlowlog"])
             {
-                $createFlowlogTragetList[$subnetId] = $nicFl
+                $createFlowlogTargetList[$subnetId] = $nicFl
                 $nsgSubnetFlMap[$subnetId] = $nicFl
                 Populate-SubnetInfo $subnetId $processList $nicFl $parentMap $disabledFlList $nsgSubnetFlMap
             }
@@ -1389,14 +1515,14 @@ function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentM
 
                 ("<tr><td>" + $nicFl.Id + "</td><td>" + $nicFl.TargetResourceId + "</td><td>" + $nicId + "</td><td>" + $true + "</td><td>" + $subnetId + "</td><td>Vmss nic has nsg flowlog so enabling vnet flowlog at subnet</td></tr>") | Out-File $reportFileName -Append
 
-                $createFlowlogTragetList[$subnetId] = $nicFl
+                $createFlowlogTargetList[$subnetId] = $nicFl
                 $nsgSubnetFlMap[$subnetId] = $nicFl
                 Populate-SubnetInfo $subnetId $processList $nicFl $parentMap $disabledFlList $nsgSubnetFlMap
             }
         }
         else
         {
-            $createFlowlogTragetList[$nicId] = $nicFl
+            $createFlowlogTargetList[$nicId] = $nicFl
 
             if ($processList[$vnetId]["Subnets"][$subnetId].AllNicsWithSameSetting -eq $false)
             {
@@ -1468,12 +1594,12 @@ function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentM
 
             if ($null -eq $processList[$vnetId]["VnetFlowLog"])
             {
-                $createFlowlogTragetList[$vnetId] = $subnetFl
+                $createFlowlogTargetList[$vnetId] = $subnetFl
             }
 
-            if ($createFlowlogTragetList.ContainsKey($subnetId))
+            if ($createFlowlogTargetList.ContainsKey($subnetId))
             {
-                $createFlowlogTragetList.Remove($subnetId)
+                $createFlowlogTargetList.Remove($subnetId)
             }
         }
         elseif ($isVnetFlSameAsSubnet)
@@ -1488,7 +1614,7 @@ function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentM
         }
         else
         {
-            $createFlowlogTragetList[$subnetId] = $subnetFl
+            $createFlowlogTargetList[$subnetId] = $subnetFl
 
             if ($processList[$vnetId].AllSubnetsWithSameSetting -eq $false)
             {
@@ -1541,10 +1667,10 @@ function Aggregate-FlowLog($processList, $nsgNicFlMap, $nsgSubnetFlMap, $parentM
 </thead>
 "@ | Out-File $reportFileName -Append
 
-    foreach($target in $createFlowlogTragetList.Keys)
+    foreach($target in $createFlowlogTargetList.Keys)
     {
-        Write-Host $target $createFlowlogTragetList[$target].Name
-        ("<tr><td>" + $target + "</td><td>" + $createFlowlogTragetList[$target].Id + "</td></tr>") | Out-File $reportFileName -Append
+        Write-Host $target $createFlowlogTargetList[$target].Name
+        ("<tr><td>" + $target + "</td><td>" + $createFlowlogTargetList[$target].Id + "</td></tr>") | Out-File $reportFileName -Append
     }
 
     Write-Host ""
@@ -1667,8 +1793,6 @@ function Check-ReRunOfAnalysisRequired($flIdToEtagTargetIdMap, $targetEtagMap)
         }
     }
 
-    Get-Job | Wait-Job
-
     if ($hasTopoChanged.isChanged)
     {
         Write-Host "There is change in topology since last time you ran the analysis so re-running analysis stage" -ForeGroundColor Magenta
@@ -1687,7 +1811,7 @@ function Run-Analysis()
     $nsgNicFlMap = @{}
     $nsgSubnetFlMap = @{}
     $parentMap = @{}
-    $createFlowlogTragetList = @{}
+    $createFlowlogTargetList = @{}
     $disabledFlList = @{}
     $flIdToEtagTargetIdMap = @{}
     $targetEtagMap = @{}
@@ -1707,9 +1831,9 @@ function Run-Analysis()
     $flList =  Get-AzNetworkWatcherFlowLog -Location $region
     Print-FlowLogs $flList
     Populate-Info $flList $processList $nsgNicFlMap $nsgSubnetFlMap $parentMap $disabledFlList $flIdToEtagTargetIdMap $targetEtagMap
-    Aggregate-FlowLog $processList $nsgNicFlMap $nsgSubnetFlMap $parentMap $disabledFlList $createFlowlogTragetList
+    Aggregate-FlowLog $processList $nsgNicFlMap $nsgSubnetFlMap $parentMap $disabledFlList $createFlowlogTargetList
 
-    Write-Host "In aggregation mode migration (recommended)" $createFlowlogTragetList.Count "vnet flowlog will be created" -ForeGroundColor Magenta
+    Write-Host "In aggregation mode migration (recommended)" $createFlowlogTargetList.Count "vnet flowlog will be created" -ForeGroundColor Magenta
     Write-Host "In non-aggregation mode migration" $flowlogCount.count "vnet flowlog will be created" -ForeGroundColor Magenta
     Write-Host "Number of NGS flowlogs to be disabled:" $disabledFlList.count -ForeGroundColor Magenta
     Write-Host "You can view the above info in html file" $reportFileName "located in the same folder as script"
@@ -1748,7 +1872,11 @@ Select:
             else
             {
                 Write-Host "$(Get-Date) Migration started" -ForeGroundColor Blue
-                CreateAggregated-Flowlogs $createFlowlogTragetList $disabledFlList $createdVnetFlowlogs
+
+                if (-not (Start-Migration $true $createFlowlogTargetList $flList $targetEtagMap $disabledFlList $createdVnetFlowlogs))
+                {
+                    $migrationState.stop = $true
+                }
             }
 
             break
@@ -1768,7 +1896,11 @@ Select:
             else
             {
                 Write-Host "$(Get-Date) Migration started" -ForeGroundColor Blue
-                CreateNonAggregated-Flowlogs $flList $disabledFlList $createdVnetFlowlogs $targetEtagMap
+
+                if (-not (Start-Migration $false $createFlowlogTargetList $flList $targetEtagMap $disabledFlList $createdVnetFlowlogs))
+                {
+                    $migrationState.stop = $true
+                }
             }
 
             break
@@ -1883,7 +2015,7 @@ if ($perms -eq '1' -or $perms -eq '2')
     Connect-AzAccount -Environment $environment
     $mutex = New-Object Threading.Mutex($false, "MyMutex")
 
-    foreach($subId in $subIdRegion.Keys)
+    :subscriptionLoop foreach($subId in $subIdRegion.Keys)
     {
         $subscriptionId = $subId
 
@@ -1895,6 +2027,12 @@ if ($perms -eq '1' -or $perms -eq '2')
             if ($perms -eq '1')
             {
                 Run-Analysis
+
+                if ($migrationState.stop)
+                {
+                    Write-Host "$(Get-Date) Migration in subscription" $subscriptionId "and region" $region "did not complete, hence remaining subscriptions and regions were not processed. Please fix the errors in the report and re-run the script" -ForeGroundColor Red
+                    break subscriptionLoop
+                }
             }
             else
             {
